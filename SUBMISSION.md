@@ -6,7 +6,7 @@
 
 **GitHub Repository Link:** [URL — candidate to fill]
 
-**Target Commit Hash:** [Exact 7-to-40 character SHA — candidate to fill]
+**Target Commit Hash:** `f350fcfdfd4dc2a7b6e9ca160f3565af569177c5`
 
 ## 1. Problem Definition
 
