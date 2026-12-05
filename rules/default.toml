@@ -1,0 +1,23 @@
+[policy]
+version = "1.0"
+issuer_cap_bps = 1500
+sector_cap_bps = 3500
+fund_cap_bps = 1500
+cash_floor_bps = 500
+max_order_bps = 500
+daily_turnover_bps = 1000
+max_firm_exit_days = 10
+participation_bps = 1000
+max_daily_loss_bps = 3000
+max_rate_shock_bps = 300
+max_cumulative_downgrade = 1
+fee_bps = 5
+impact_bps = 15
+min_trade_benefit_bps = 20
+
+[bands]
+min_rating = ["AAA", "AA", "A", "BBB", "B"]
+max_duration_bps = [200, 400, 600, 800, 1000]
+
+[restricted]
+assets = []

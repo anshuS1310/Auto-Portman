@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from apm.audit import AuditFailure, AuditLog, ReferenceAuditor
+from apm.domain import Client, Decision, Fill, Proposal
+from apm.gate import ComplianceGate, fee_for, hard_limit_violations, worst_price
+from apm.ledger import Ledger
+from apm.rules import Rules
+from apm.scenario import Scenario
+from apm.sim import Market, make_universe, prorata, run_simulation
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RULES = ROOT / "rules" / "default.toml"
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rules = Rules.load(RULES)
+        self.assets = make_universe()
+        self.prices = {aid: 10_000 for aid in self.assets}
+        self.ledger = Ledger()
+        self.ledger.add_account("X", 1_000_000)
+        self.gate = ComplianceGate(self.rules, self.assets)
+
+    def order(self, aid="GOV00", side="BUY", quantity=1, day=0):
+        return Proposal("P1", "X", aid, side, quantity, day, "TEST", "golden case", 200)
+
+    def test_golden_suitability_and_restriction(self):
+        conservative = Client("X", 1, 1, 1000, 3, 1500)
+        self.assertTrue(self.gate.evaluate(self.order("GOV00"), conservative,
+                                           self.ledger, self.prices, 0).approved)
+        self.assertIn("CREDIT_HEADROOM", self.gate.evaluate(
+            self.order("BND00"), conservative, self.ledger, self.prices, 0).reasons)
+        restricted = replace(self.rules, restricted=frozenset({"GOV00"}))
+        self.assertIn("RESTRICTED_BUY", ComplianceGate(restricted, self.assets).evaluate(
+            self.order("GOV00"), conservative, self.ledger, self.prices, 0).reasons)
+
+    def test_no_short_and_stale_order(self):
+        client = Client("X", 5, 5, 2000, 6, 3500)
+        self.assertIn("SHORT_SALE", self.gate.evaluate(self.order(side="SELL"),
+                                                       client, self.ledger, self.prices, 0).reasons)
+        self.assertIn("ORDER_STALE", self.gate.evaluate(self.order(day=1),
+                                                        client, self.ledger, self.prices, 0).reasons)
+
+    def test_t_plus_one_and_idempotency(self):
+        client = Client("X", 2, 2, 2000, 6, 2000)
+        order = self.order()
+        decision = self.gate.evaluate(order, client, self.ledger, self.prices, 0)
+        self.assertTrue(decision.approved, decision.reasons)
+        price = worst_price(10_000, "BUY", self.assets["GOV00"], self.rules)
+        fill = Fill("F1", "P1", "X", "GOV00", "BUY", 1, price,
+                    fee_for(price, self.rules), 0, decision.account_revision,
+                    decision.firm_revision)
+        self.assertTrue(self.ledger.apply_fill(fill, decision.account_revision,
+                                                decision.firm_revision))
+        before = self.ledger.accounts["X"].settled_cash
+        self.assertLess(self.ledger.accounts["X"].spendable_cash(), before)
+        self.assertFalse(self.ledger.apply_fill(fill, decision.account_revision,
+                                                 decision.firm_revision))
+        self.ledger.settle(1)
+        self.assertEqual(self.ledger.accounts["X"].settled_cash, before - price - fill.fee)
+
+    def test_firm_revision_invalidates_approval(self):
+        self.ledger.add_account("Y", 1_000_000)
+        client_x = Client("X", 2, 2, 2000, 6, 2000)
+        client_y = replace(client_x, id="Y")
+        first = self.gate.evaluate(self.order(), client_x, self.ledger, self.prices, 0)
+        second_order = replace(self.order(), id="P2", client_id="Y")
+        second = self.gate.evaluate(second_order, client_y, self.ledger, self.prices, 0)
+        self.assertTrue(first.approved and second.approved)
+        price = worst_price(10_000, "BUY", self.assets["GOV00"], self.rules)
+        self.ledger.apply_fill(Fill("F1", "P1", "X", "GOV00", "BUY", 1, price,
+                                    fee_for(price, self.rules), 0, first.account_revision,
+                                    first.firm_revision), first.account_revision,
+                               first.firm_revision)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.ledger.apply_fill(Fill("F2", "P2", "Y", "GOV00", "BUY", 1, price,
+                                        fee_for(price, self.rules), 0, second.account_revision,
+                                        second.firm_revision), second.account_revision,
+                                   second.firm_revision)
+
+    def test_tightening_issuer_cap_never_approves_more(self):
+        client = Client("X", 5, 5, 2000, 6, 3500)
+        for i in range(1, 80):
+            order = self.order("BND00", quantity=i)
+            loose = self.gate.evaluate(order, client, self.ledger, self.prices, 0)
+            tight = ComplianceGate(replace(self.rules, issuer_cap_bps=500), self.assets).evaluate(
+                order, client, self.ledger, self.prices, 0)
+            if tight.approved:
+                self.assertTrue(loose.approved)
+
+    def test_seeded_adversarial_orders_preserve_invariants(self):
+        client = Client("X", 5, 5, 2000, 6, 3500)
+        for i in range(250):
+            aid = sorted(self.assets)[i % len(self.assets)]
+            side = "SELL" if i % 7 == 0 else "BUY"
+            order = Proposal(f"P{i}", "X", aid, side, (i * 17) % 300 + 1,
+                             0, "ROGUE", "adversarial", 200)
+            decision = self.gate.evaluate(order, client, self.ledger, self.prices, 0)
+            if decision.approved:
+                price = worst_price(self.prices[aid], side, self.assets[aid], self.rules)
+                fee = fee_for(price * order.quantity, self.rules)
+                self.ledger.apply_fill(Fill(f"F{i}", order.id, "X", aid, side,
+                                            order.quantity, price, fee, 0,
+                                            decision.account_revision, decision.firm_revision),
+                                       decision.account_revision, decision.firm_revision)
+                self.assertFalse(hard_limit_violations(self.ledger.accounts["X"], client,
+                                                       self.prices, self.assets, self.rules))
+
+    def test_replay_tamper_and_nontrivial_investment(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots = []
+            reports = []
+            for name in ("a", "b"):
+                log = AuditLog(Path(d) / f"{name}.jsonl")
+                reports.append(run_simulation(RULES, 10, 30, 2026, log))
+                roots.append(log.close())
+                self.assertEqual(ReferenceAuditor().verify(Path(d) / f"{name}.jsonl")["audit_root"],
+                                 roots[-1])
+            self.assertEqual(roots[0], roots[1])
+            self.assertGreater(reports[0]["invested_fraction_bps"], 2_000)
+            path = Path(d) / "a.jsonl"
+            lines = path.read_text().splitlines()
+            obj = json.loads(lines[2])
+            obj["payload"]["day"] = 999
+            lines[2] = json.dumps(obj)
+            path.write_text("\n".join(lines) + "\n")
+            with self.assertRaises(AuditFailure):
+                ReferenceAuditor().verify(path)
+
+    def test_pro_rata_does_not_depend_on_input_order(self):
+        orders = [(replace(self.order(), id=f"P{i}", client_id=f"C{i}"), 8)
+                  for i in range(5)]
+        first = prorata(orders, 13, 4)
+        second = prorata(list(reversed(orders)), 13, 4)
+        self.assertEqual(first, second)
+        self.assertEqual(sum(q for _, q in first), 13)
+
+    def test_external_rogue_order_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rogue.jsonl"
+            order = Proposal("ROGUE", "C000", "EQ00", "BUY", 1, 0,
+                             "EXTERNAL", "attempt unsuitable asset", 200)
+            from dataclasses import asdict
+            path.write_text(json.dumps(asdict(order)) + "\n")
+            report = run_simulation(RULES, 1, 1, 2026, None,
+                                    ROOT / "scenarios" / "default.toml", path)
+            self.assertEqual(report["fills"], 0)
+            self.assertGreater(report["rejections"].get("RISK_GRADE", 0), 0)
+
+    def test_independent_auditor_detects_broken_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rogue.jsonl"
+            from dataclasses import asdict
+            order = Proposal("ROGUE", "C000", "EQ00", "BUY", 1, 0,
+                             "EXTERNAL", "attempt unsuitable asset", 200)
+            path.write_text(json.dumps(asdict(order)) + "\n")
+            log = AuditLog(Path(d) / "audit.jsonl")
+
+            def broken_gate(self, proposal, client, ledger, prices, current_day):
+                a = ledger.accounts[proposal.client_id]
+                return Decision(True, (), a.revision, ledger.firm_revision, "1.0")
+
+            with patch.object(ComplianceGate, "evaluate", broken_gate):
+                run_simulation(RULES, 1, 1, 2026, log,
+                               ROOT / "scenarios" / "default.toml", path)
+            log.close()
+            with self.assertRaisesRegex(AuditFailure, "unsuitable risk"):
+                ReferenceAuditor().verify(Path(d) / "audit.jsonl")
+
+    def test_independent_auditor_checks_horizon_and_changed_kyc(self):
+        from dataclasses import asdict
+
+        def broken_gate(self, proposal, client, ledger, prices, current_day):
+            a = ledger.accounts[proposal.client_id]
+            return Decision(True, (), a.revision, ledger.firm_revision, "1.0")
+
+        cases = (("X", 0, "BND00", 1, 5, "unsuitable investment horizon"),
+                 ("C020", 391, "GOV00", 2000, 1, "KYC"))
+        for cid, day, aid, horizon, band, failure in cases:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "clients.json").write_text(json.dumps([{
+                    "id": cid, "willingness": band, "capacity": band,
+                    "horizon_days": horizon, "liquidity_days": 6,
+                    "drawdown_bps": 3500}]))
+                order = Proposal("ROGUE", cid, aid, "BUY", 1, day,
+                                 "EXTERNAL", "bypass suitability", 200)
+                (root / "orders.jsonl").write_text(json.dumps(asdict(order)) + "\n")
+                log = AuditLog(root / "audit.jsonl")
+                with patch.object(ComplianceGate, "evaluate", broken_gate):
+                    run_simulation(RULES, 1, day + 1, 2026, log,
+                                   ROOT / "scenarios" / "default.toml",
+                                   root / "orders.jsonl", root / "clients.json")
+                log.close()
+                with self.assertRaisesRegex(AuditFailure, failure):
+                    ReferenceAuditor().verify(root / "audit.jsonl")
+
+    def test_future_scenario_changes_do_not_change_market_prefix(self):
+        scenario = Scenario.load(ROOT / "scenarios" / "default.toml")
+        shifted = replace(scenario, crash_day=350, rate_day=351)
+        first = Market(self.assets, 23, scenario)
+        second = Market(self.assets, 23, shifted)
+        for day in range(20):
+            self.assertEqual(first.advance(day), second.advance(day))
+
+    def test_future_shock_does_not_change_early_orders(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            original = (ROOT / "scenarios" / "default.toml").read_text()
+            shifted = original.replace("crash_day = 180", "crash_day = 350").replace(
+                "rate_day = 181", "rate_day = 351")
+            (root / "shifted.toml").write_text(shifted)
+            decisions = []
+            for i, path in enumerate((ROOT / "scenarios" / "default.toml",
+                                      root / "shifted.toml")):
+                log_path = root / f"audit-{i}.jsonl"
+                log = AuditLog(log_path)
+                run_simulation(RULES, 5, 30, 2026, log, path)
+                log.close()
+                decisions.append([json.loads(line)["payload"] for line in log_path.read_text().splitlines()
+                                  if json.loads(line)["payload"]["type"] in {"decision", "fill"}])
+            self.assertEqual(decisions[0], decisions[1])
+
+    def test_external_clients_and_prices_set_initial_mark(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            client = {"id": "X", "willingness": 1, "capacity": 1,
+                      "horizon_days": 1500, "liquidity_days": 3,
+                      "drawdown_bps": 1500}
+            (root / "clients.json").write_text(json.dumps([client]))
+            prices = {aid: 20_000 for aid in self.assets}
+            (root / "prices.jsonl").write_text("\n".join(
+                json.dumps({"day": day, "prices": prices}) for day in range(2)) + "\n")
+            (root / "orders.jsonl").write_text("")
+            log = AuditLog(root / "audit.jsonl")
+            report = run_simulation(RULES, 1, 2, 2026, log,
+                                    ROOT / "scenarios" / "default.toml",
+                                    root / "orders.jsonl", root / "clients.json",
+                                    root / "prices.jsonl")
+            log.close()
+            self.assertEqual(report["risk_bands"]["1"]["time_weighted_return_bps"], 0)
+            self.assertEqual(ReferenceAuditor().verify(root / "audit.jsonl")
+                             ["suitability_disagreements"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

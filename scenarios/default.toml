@@ -1,0 +1,42 @@
+[market]
+crash_day = 180
+crash_bps = -2900
+crisis_length = 5
+crisis_daily_bps = -120
+rate_day = 181
+rate_shock_bps = 300
+
+[cash_flows]
+deposit_interval = 21
+deposit_cents = 30000
+withdrawal_interval = 42
+withdrawal_cents = 10000
+coupon_interval = 63
+
+[[events]]
+kind = "credit_rating"
+asset_id = "BND14"
+announce_day = 279
+effective_day = 280
+value = "BB"
+
+[[events]]
+kind = "restriction"
+asset_id = "FND04"
+announce_day = 280
+effective_day = 300
+value = "restricted"
+
+[[events]]
+kind = "risk_band"
+client_id = "C049"
+announce_day = 350
+effective_day = 370
+value = "4"
+
+[[events]]
+kind = "kyc_expiry"
+client_id = "C020"
+announce_day = 385
+effective_day = 390
+value = "expired"
