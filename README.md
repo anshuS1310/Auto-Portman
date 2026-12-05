@@ -10,7 +10,7 @@ From this directory in WSL on Windows with Docker Desktop (tested), or on Linux 
 make run
 ```
 
-This builds the digest-pinned Python image, runs the complete sample scenario, independently audits it, and generates `output/report.json` and `output/audit.jsonl` locally. Generated outputs are Git-ignored. No API key, database, broker, network service, or manual dataset is required at runtime. The first build needs network access to pull the pinned base image. The tested run must finish inside the challenge's three-minute build-plus-run limit.
+This builds the digest-pinned Python image, runs the complete sample scenario, independently audits it, and generates `output/report.json` and `output/audit.jsonl` locally. Generated outputs are Git-ignored. No API key, database, broker, network service, or manual dataset is required at runtime. The first build needs network access to pull the pinned base image. On Windows 11 with Docker Desktop, a fresh clone completed `make run` in 28.12 seconds wall-clock, with Docker's build cache warm.
 
 ```bash
 make test    # unit, adversarial, replay, mutation, and invariant checks
