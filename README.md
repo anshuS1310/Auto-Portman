@@ -4,13 +4,13 @@ A seeded, offline multi-agent simulation manages 50 separate client accounts for
 
 ## One-command run
 
-From this directory in a Linux shell with GNU Make and Docker Engine available:
+From this directory in WSL on Windows with Docker Desktop (tested), or on Linux with Docker Engine and GNU Make:
 
 ```bash
 make run
 ```
 
-This builds the digest-pinned Python image, runs the complete sample scenario, independently audits it, and writes `output/report.json` and `output/audit.jsonl`. No API key, database, broker, network service, or manual dataset is required at runtime. The first build needs network access to pull the pinned base image. The tested run must finish inside the challenge's three-minute build-plus-run limit.
+This builds the digest-pinned Python image, runs the complete sample scenario, independently audits it, and generates `output/report.json` and `output/audit.jsonl` locally. Generated outputs are Git-ignored. No API key, database, broker, network service, or manual dataset is required at runtime. The first build needs network access to pull the pinned base image. The tested run must finish inside the challenge's three-minute build-plus-run limit.
 
 ```bash
 make test    # unit, adversarial, replay, mutation, and invariant checks
