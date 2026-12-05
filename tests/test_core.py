@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from apm.audit import AuditFailure, AuditLog, ReferenceAuditor
+from apm.audit import AuditFailure, AuditLog, ReferenceAuditor, canonical
 from apm.domain import Client, Decision, Fill, Proposal
 from apm.gate import ComplianceGate, fee_for, hard_limit_violations, worst_price
 from apm.ledger import Ledger
 from apm.rules import Rules
 from apm.scenario import Scenario
-from apm.sim import Market, make_universe, prorata, run_simulation
+from apm.sim import (Market, RebalanceAgent, RiskAgent, make_universe, prorata,
+                     rounded_div, run_simulation)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +50,96 @@ class CoreTests(unittest.TestCase):
                                                        client, self.ledger, self.prices, 0).reasons)
         self.assertIn("ORDER_STALE", self.gate.evaluate(self.order(day=1),
                                                         client, self.ledger, self.prices, 0).reasons)
+
+    def test_exact_lots_prices_ids_and_source_cannot_be_forged(self):
+        client = Client("X", 5, 5, 2000, 6, 3500)
+        for bad_quantity in (2.5, "5", None, True):
+            with self.subTest(quantity=bad_quantity):
+                order = replace(self.order(), quantity=bad_quantity)
+                self.assertIn("ORDER_INVALID", self.gate.evaluate(
+                    order, client, self.ledger, self.prices, 0).reasons)
+        self.assertIn("ORDER_INVALID", self.gate.evaluate(
+            replace(self.order(), id=2), client, self.ledger, self.prices, 0).reasons)
+        self.assertIn("SOURCE_SIDE_INVALID", self.gate.evaluate(
+            replace(self.order(), source="CURE", benefit_bps=0),
+            client, self.ledger, self.prices, 0).reasons)
+        self.assertIn("MARKET_DATA_INVALID", self.gate.evaluate(
+            self.order(), client, self.ledger, {**self.prices, "GOV00": 10_000.0}, 0).reasons)
+        fill = Fill("F", "P", "X", "GOV00", "BUY", 2.5, 10_000, 1, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, "exact integers"):
+            self.ledger.apply_fill(fill, 0, 0)
+
+    def test_rounded_market_math_has_no_floor_bias_at_half_steps(self):
+        self.assertEqual(rounded_div(10_000 * 10_001, 10_000), 10_001)
+        self.assertEqual(rounded_div(10_000 * 9_999, 10_000), 9_999)
+        self.assertEqual(rounded_div(9_999 * 10_001, 10_000), 10_000)
+        self.assertEqual(rounded_div(-5, 10), -1)
+        self.assertEqual(rounded_div(5, 10), 1)
+
+    def test_rebalance_agent_sells_excess_investment(self):
+        client = Client("X", 2, 2, 2000, 6, 2000)
+        account = self.ledger.accounts["X"]
+        account.settled_cash = 2_000_000
+        account.holdings = {f"EQ{i:02d}": 100 for i in range(8)}
+        market = Market(self.assets, 2026, Scenario.load(ROOT / "scenarios" / "default.toml"))
+        proposal = RebalanceAgent(RiskAgent()).propose_rebalance(
+            0, client, self.ledger, market, self.rules, 0)
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal.side, "SELL")
+        self.assertEqual(proposal.source, "REBALANCE")
+        self.assertTrue(self.gate.evaluate(proposal, client, self.ledger,
+                                           market.prices, 0).approved)
+
+    def test_cash_raising_settles_before_large_withdrawal(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            scenario = (ROOT / "scenarios" / "default.toml").read_text().replace(
+                "withdrawal_cents = 500000", "withdrawal_cents = 9500000")
+            (root / "scenario.toml").write_text(scenario)
+            log = AuditLog(root / "audit.jsonl")
+            report = run_simulation(RULES, 1, 70, 2026, log, root / "scenario.toml")
+            log.close()
+            records = [json.loads(line)["payload"] for line in
+                       (root / "audit.jsonl").read_text().splitlines()]
+            sources = {item["proposal"]["id"]: item["proposal"]["source"]
+                       for item in records if item["type"] == "decision"}
+            filled_sources = [sources[item["fill"]["proposal_id"]]
+                              for item in records if item["type"] == "fill"]
+            self.assertIn("WITHDRAWAL", filled_sources)
+            self.assertEqual(report["unfilled_withdrawals"], 0)
+            self.assertEqual(ReferenceAuditor().verify(root / "audit.jsonl")
+                             ["suitability_disagreements"], 0)
+
+    def test_malformed_duplicate_and_rogue_input_does_not_abort_run(self):
+        from dataclasses import asdict
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            good = self.order()
+            good = replace(good, client_id="C000")
+            lines = [json.dumps(asdict(good)),
+                     json.dumps({**asdict(good), "asset_id": "EQ00"}),
+                     json.dumps({**asdict(good), "id": "BAD-FLOAT", "quantity": 2.5}),
+                     json.dumps({**asdict(good), "id": "BAD-TEXT", "quantity": "5"}),
+                     json.dumps({**asdict(good), "id": "BAD-NULL", "quantity": None}),
+                     json.dumps({**asdict(good), "id": "BAD-SOURCE", "source": "CURE",
+                                 "benefit_bps": 0}),
+                     "{invalid-json"]
+            (root / "orders.jsonl").write_text("\n".join(lines) + "\n")
+            log = AuditLog(root / "audit.jsonl")
+            report = run_simulation(RULES, 1, 1, 2026, log,
+                                    ROOT / "scenarios" / "default.toml",
+                                    root / "orders.jsonl")
+            log.close()
+            self.assertEqual(report["fills"], 1)
+            self.assertEqual(report["rejections"]["DUPLICATE_PROPOSAL_ID"], 1)
+            self.assertEqual(report["rejections"]["ORDER_INVALID"], 4)
+            self.assertGreaterEqual(report["rejections"].get("COST_BENEFIT", 0), 1)
+            external = [json.loads(line)["payload"]["proposal"]
+                        for line in (root / "audit.jsonl").read_text().splitlines()
+                        if json.loads(line)["payload"]["type"] == "decision"]
+            self.assertTrue(all(order["source"] == "EXTERNAL" for order in external))
+            self.assertEqual(ReferenceAuditor().verify(root / "audit.jsonl")
+                             ["fills_rechecked"], 1)
 
     def test_t_plus_one_and_idempotency(self):
         client = Client("X", 2, 2, 2000, 6, 2000)
@@ -95,6 +187,14 @@ class CoreTests(unittest.TestCase):
                 order, client, self.ledger, self.prices, 0)
             if tight.approved:
                 self.assertTrue(loose.approved)
+
+    def test_issuer_cap_includes_sovereign_positions(self):
+        self.ledger.accounts["X"].settled_cash = 8_510_000
+        self.ledger.accounts["X"].holdings["GOV00"] = 149
+        client = Client("X", 2, 2, 2000, 6, 2000)
+        decision = self.gate.evaluate(self.order("GOV01", quantity=10),
+                                      client, self.ledger, self.prices, 0)
+        self.assertIn("ISSUER_CAP", decision.reasons)
 
     def test_seeded_adversarial_orders_preserve_invariants(self):
         client = Client("X", 5, 5, 2000, 6, 3500)
@@ -175,6 +275,28 @@ class CoreTests(unittest.TestCase):
             with self.assertRaisesRegex(AuditFailure, "unsuitable risk"):
                 ReferenceAuditor().verify(Path(d) / "audit.jsonl")
 
+    def test_independent_auditor_rejects_fractional_fill_with_valid_chain(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "audit.jsonl"
+            log = AuditLog(path)
+            report = run_simulation(RULES, 1, 1, 2026, log)
+            log.close()
+            self.assertGreater(report["fills"], 0)
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+            fill = next(row["payload"]["fill"] for row in records
+                        if row["payload"]["type"] == "fill")
+            fill["quantity"] = 1.5
+            previous = "0" * 64
+            for record in records:
+                record["prev"] = previous
+                record.pop("hash", None)
+                digest = hashlib.sha256(canonical(record)).hexdigest()
+                record["hash"] = digest
+                previous = digest
+            path.write_text("\n".join(canonical(row).decode() for row in records) + "\n")
+            with self.assertRaisesRegex(AuditFailure, "non-integral or malformed fill"):
+                ReferenceAuditor().verify(path)
+
     def test_independent_auditor_checks_horizon_and_changed_kyc(self):
         from dataclasses import asdict
 
@@ -214,19 +336,23 @@ class CoreTests(unittest.TestCase):
     def test_future_shock_does_not_change_early_orders(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            original = (ROOT / "scenarios" / "default.toml").read_text()
-            shifted = original.replace("crash_day = 180", "crash_day = 350").replace(
-                "rate_day = 181", "rate_day = 351")
-            (root / "shifted.toml").write_text(shifted)
+            base = {aid: 10_000 + i * 71 for i, aid in enumerate(sorted(self.assets))}
+            changed_future = {aid: price * 10_200 // 10_000 for aid, price in base.items()}
             decisions = []
-            for i, path in enumerate((ROOT / "scenarios" / "default.toml",
-                                      root / "shifted.toml")):
+            for i, future in enumerate((base, changed_future)):
+                prices_path = root / f"prices-{i}.jsonl"
+                rows = [{"day": day, "prices": base if day < 29 else future}
+                        for day in range(30)]
+                prices_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
                 log_path = root / f"audit-{i}.jsonl"
                 log = AuditLog(log_path)
-                run_simulation(RULES, 5, 30, 2026, log, path)
+                run_simulation(RULES, 5, 30, 2026, log,
+                               ROOT / "scenarios" / "default.toml",
+                               prices_path=prices_path)
                 log.close()
                 decisions.append([json.loads(line)["payload"] for line in log_path.read_text().splitlines()
-                                  if json.loads(line)["payload"]["type"] in {"decision", "fill"}])
+                                  if json.loads(line)["payload"]["type"] in {"decision", "fill"}
+                                  and json.loads(line)["payload"].get("day", -1) < 29])
             self.assertEqual(decisions[0], decisions[1])
 
     def test_external_clients_and_prices_set_initial_mark(self):

@@ -86,6 +86,21 @@ class Proposal:
     benefit_bps: int = 0
 
 
+def proposal_shape_errors(proposal: Proposal) -> tuple[str, ...]:
+    """Validate untrusted values before any arithmetic, lookup, or sorting."""
+    if (any(type(getattr(proposal, name)) is not str or not getattr(proposal, name)
+            for name in ("id", "client_id", "asset_id", "side", "source", "reason"))
+            or type(proposal.quantity) is not int or proposal.quantity <= 0
+            or type(proposal.day) is not int or proposal.day < 0
+            or type(proposal.benefit_bps) is not int):
+        return ("ORDER_INVALID",)
+    if proposal.side not in {"BUY", "SELL"}:
+        return ("ORDER_INVALID",)
+    if proposal.side == "BUY" and proposal.source in {"CURE", "WITHDRAWAL"}:
+        return ("SOURCE_SIDE_INVALID",)
+    return ()
+
+
 @dataclass(frozen=True, slots=True)
 class Decision:
     approved: bool

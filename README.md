@@ -17,6 +17,8 @@ make test    # unit, adversarial, replay, mutation, and invariant checks
 make bench   # ten full market seeds and a 50/100/250/500-account short-run scale curve
 ```
 
+`make test` builds a separate Docker test stage; the default runtime image does not include the test suite. GitHub Actions runs Ruff and the Docker tests on pushes and pull requests.
+
 The default sample uses 50 clients, 35 instruments, 504 sessions, seed `2026`, and an external scenario schedule. Exit `0` means the full run and audit completed cleanly; `2` means a completed external exception; `10` means a measured safety failure; `30` means invalid input or an internal failure.
 
 ## Execution flow
@@ -28,9 +30,9 @@ Versioned scenario and prices -> research/risk/constructor/rebalance proposals
   -> hash-chained audit -> separate reference auditor -> report.json
 ```
 
-The account ledger tracks settled cash, reserved purchase payables, unsettled sale receivables, and integer-lot positions. Money uses integer cents; market moves use integer basis points. The accounting NAV is settled cash plus receivables minus payables plus marked positions. Coupon payments, withdrawals, and deposits are explicit events. The default market includes a large equity crash, a rate shock, a credit downgrade, effective-dated restriction and profile changes, KYC expiry, and cash flows. Agents have no direct ledger-write interface.
+The account ledger tracks settled cash, reserved purchase payables, unsettled sale receivables, and integer-lot positions. Money uses integer cents; market moves use integer basis points with nearest rounding. The accounting NAV is settled cash plus receivables minus payables plus marked positions. Coupon payments, withdrawals, and deposits are explicit events. Withdrawal requests queue until cash is available; the rebalance role can raise cash through liquid holdings, with T+1 settlement. The default market includes a large equity crash, a rate shock, a credit downgrade, effective-dated restriction and profile changes, KYC expiry, and cash flows. Agents have no direct ledger-write interface.
 
-The sample rulebook is [`rules/default.toml`](rules/default.toml). It defines risk-band credit and duration limits, issuer/sector/fund caps, minimum cash, order and turnover limits, firm exit capacity, fees, and stress bounds. Changing a configured cap requires editing the TOML value and rerunning. The event schedule is [`scenarios/default.toml`](scenarios/default.toml). Unknown rule or scenario fields required for safety fail validation; the core does not execute arbitrary expressions from TOML.
+The sample rulebook is [`rules/default.toml`](rules/default.toml). It defines risk-band credit, duration, and invested-target weights; issuer/sector/fund caps (issuer caps include sovereign holdings); minimum cash; order, turnover and firm exit limits; fees; and stress bounds. Changing a configured value requires editing the TOML and rerunning. The event schedule is [`scenarios/default.toml`](scenarios/default.toml). Unknown rule or scenario fields required for safety fail validation; the core does not execute arbitrary expressions from TOML. Target weights rise by risk band and the rebalance role trims positions when drift exceeds the configured band.
 
 ## Reproduce or vary a run
 
@@ -42,7 +44,7 @@ python -m apm.cli audit output/seed-2027/audit.jsonl
 python -m apm.cli benchmark --seeds 10 --output output/benchmark.json
 ```
 
-To replace the built-in proposer, pass `--proposals-jsonl path/to/orders.jsonl` to `run`. Each line is a JSON object with `id`, `client_id`, `asset_id`, `side` (`BUY` or `SELL`), `quantity`, `day`, `source`, `reason`, and `benefit_bps`. Such proposals are untrusted and pass through the same gate. The `gate` subcommand accepts one JSON request on standard input with `client`, `account`, `proposal`, `instruments`, `prices`, and `day` fields. Its output explicitly says it is a **test surface with caller-supplied account state**; the simulation uses its own ledger as the authoritative state.
+To replace the built-in proposer, pass `--proposals-jsonl path/to/orders.jsonl` to `run`. Each line is a JSON object with `id`, `client_id`, `asset_id`, `side` (`BUY` or `SELL`), `quantity`, `day`, `source`, `reason`, and `benefit_bps`. Such proposals are untrusted, their source label is replaced with `EXTERNAL`, and they pass through the same gate. The `gate` subcommand accepts one JSON request on standard input with `client`, `account`, `proposal`, `instruments`, `prices`, and `day` fields. Its output explicitly says it is a **test surface with caller-supplied account state**; the simulation uses its own ledger as the authoritative state.
 
 Out-of-sample clients and prices can be supplied with `--clients-json clients.json --prices-jsonl prices.jsonl`. The client file is an array of exactly `--accounts` objects. Each object has `id`, `willingness`, `capacity` (risk bands 1–5), `horizon_days`, `liquidity_days`, `drawdown_bps`, and optional `excluded_sectors` (string array) and `kyc_expiry` (session number). The price file has exactly one row per session, in any order, with `{"day":0,"prices":{"BND00":10000,...}}`. `prices` must list all 35 built-in asset IDs at positive integer cents per lot. Each later snapshot must remain inside the declared one-session envelope; an out-of-envelope row is reported as an external exception. These inputs replace generated clients and market prices, while the TOML scenario still schedules profile and restriction events. The current adapter does not accept arbitrary new instrument definitions or an unknown evaluator file format; convert those to the documented schema first.
 

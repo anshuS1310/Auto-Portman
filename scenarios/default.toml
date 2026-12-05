@@ -10,7 +10,7 @@ rate_shock_bps = 300
 deposit_interval = 21
 deposit_cents = 30000
 withdrawal_interval = 42
-withdrawal_cents = 10000
+withdrawal_cents = 500000
 coupon_interval = 63
 
 [[events]]

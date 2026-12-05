@@ -103,6 +103,12 @@ class Ledger:
 
     def apply_fill(self, fill: Fill, current_account_revision: int,
                    current_firm_revision: int) -> bool:
+        if (any(type(getattr(fill, name)) is not str or not getattr(fill, name)
+                for name in ("id", "proposal_id", "client_id", "asset_id", "side"))
+                or any(type(getattr(fill, name)) is not int
+                       for name in ("quantity", "price", "fee", "day",
+                                    "approval_account_revision", "approval_firm_revision"))):
+            raise ValueError("fill fields must be exact integers and nonempty strings")
         if fill.id in self.seen_events:
             return False
         a = self.accounts[fill.client_id]

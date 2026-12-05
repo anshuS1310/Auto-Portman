@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Lint
+        run: >-
+          docker run --rm -v "$PWD:/app" -w /app
+          --entrypoint sh
+          python:3.13.5-slim@sha256:4c2cf9917bd1cbacc5e9b07320025bdb7cdf2df7b0ceaccb55e9dd7e30987419
+          -c "pip install --no-cache-dir ruff==0.15.5 && ruff check src tests"
+      - name: Test
+        run: make test

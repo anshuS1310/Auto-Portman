@@ -98,8 +98,8 @@ class ReferenceAuditor:
                 restricted = set(payload["restricted"])
                 bands = payload["bands"]
                 kyc_expiry = payload["kyc_expiry"]
-                if any(v <= 0 for v in prices.values()):
-                    raise AuditFailure("nonpositive market price")
+                if any(type(v) is not int or v <= 0 for v in prices.values()):
+                    raise AuditFailure("nonintegral or nonpositive market price")
                 if set(prices) != set(assets):
                     raise AuditFailure("market snapshot is incomplete")
                 for aid, price in prices.items():
@@ -114,9 +114,25 @@ class ReferenceAuditor:
                             raise AuditFailure("price outside declared daily envelope")
                 prior_prices = prices
             elif typ == "decision" and payload["approved"]:
-                approvals[payload["proposal"]["id"]] = payload["proposal"]
+                proposal = payload["proposal"]
+                if (any(type(proposal.get(name)) is not str or not proposal[name]
+                        for name in ("id", "client_id", "asset_id", "side", "source", "reason"))
+                        or any(type(proposal.get(name)) is not int
+                               for name in ("quantity", "day", "benefit_bps"))
+                        or proposal["quantity"] <= 0 or proposal["day"] < 0
+                        or proposal["side"] not in {"BUY", "SELL"}):
+                    raise AuditFailure("approved malformed proposal")
+                if proposal["id"] in approvals:
+                    raise AuditFailure("duplicate approved proposal id")
+                approvals[proposal["id"]] = proposal
             elif typ == "fill":
                 fill = payload["fill"]
+                if (any(type(fill.get(name)) is not str or not fill[name]
+                        for name in ("id", "proposal_id", "client_id", "asset_id", "side"))
+                        or any(type(fill.get(name)) is not int
+                               for name in ("quantity", "price", "fee", "day",
+                                            "approval_account_revision", "approval_firm_revision"))):
+                    raise AuditFailure("non-integral or malformed fill")
                 oid = fill["proposal_id"]
                 if oid not in approvals or fill["id"] in filled_ids:
                     raise AuditFailure("unapproved or duplicate fill")
@@ -145,6 +161,10 @@ class ReferenceAuditor:
                     if (asset["kind"] == "CORPORATE"
                             and asset["maturity_day"] - fill["day"] > client["horizon_days"]):
                         raise AuditFailure("unsuitable investment horizon")
+                    minimum_benefit = (asset["spread_bps"] + policy["impact_bps"]
+                                       + policy["fee_bps"] + policy["min_trade_benefit_bps"])
+                    if order["benefit_bps"] < minimum_benefit:
+                        raise AuditFailure("buy fails cost-benefit floor")
                 filled_ids.add(fill["id"])
                 seen_fill_count += 1
             elif typ == "ledger":
@@ -207,9 +227,8 @@ class ReferenceAuditor:
                     for aid, qty in state["holdings"].items():
                         asset = assets[aid]
                         value = qty * prices[aid]
-                        if asset["kind"] != "SOVEREIGN":
-                            issuer[asset["issuer"]] = issuer.get(asset["issuer"], 0) + value
-                            sector[asset["sector"]] = sector.get(asset["sector"], 0) + value
+                        issuer[asset["issuer"]] = issuer.get(asset["issuer"], 0) + value
+                        sector[asset["sector"]] = sector.get(asset["sector"], 0) + value
                         if asset["kind"] == "FUND" and value * 10_000 > nav * policy["fund_cap_bps"]:
                             raise AuditFailure("independent fund-cap breach")
                         duration += value * asset["duration_bps"]

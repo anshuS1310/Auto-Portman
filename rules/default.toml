@@ -18,6 +18,7 @@ min_trade_benefit_bps = 20
 [bands]
 min_rating = ["AAA", "AA", "A", "BBB", "B"]
 max_duration_bps = [200, 400, 600, 800, 1000]
+target_invested_bps = [1000, 2700, 4400, 5900, 6100]
 
 [restricted]
 assets = []

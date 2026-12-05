@@ -161,7 +161,7 @@ def main() -> int:
         if args.command == "benchmark":
             return command_benchmark(args)
         raise ValueError("unknown command")
-    except (ValueError, KeyError, OSError, AuditFailure) as exc:
+    except (ValueError, TypeError, KeyError, OSError, AuditFailure) as exc:
         print(f"APM error: {exc}", file=sys.stderr)
         return 30
 

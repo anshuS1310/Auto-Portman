@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .domain import Account, Client, Decision, Instrument, Proposal, rating_rank
+from .domain import (Account, Client, Decision, Instrument, Proposal,
+                     proposal_shape_errors, rating_rank)
 from .ledger import Ledger
 from .rules import Rules
 
@@ -48,9 +49,8 @@ def hard_limit_violations(account: Account, client: Client, prices: dict[str, in
             continue
         asset = instruments[asset_id]
         value = qty * prices[asset_id]
-        if asset.kind != "SOVEREIGN":
-            issuer[asset.issuer] = issuer.get(asset.issuer, 0) + value
-            sector[asset.sector] = sector.get(asset.sector, 0) + value
+        issuer[asset.issuer] = issuer.get(asset.issuer, 0) + value
+        sector[asset.sector] = sector.get(asset.sector, 0) + value
         duration_num += value * asset.duration_bps
         if asset.kind == "FUND" and value * 10_000 > nav * rules.fund_cap_bps:
             issues.append("FUND_CAP")
@@ -70,23 +70,34 @@ class ComplianceGate:
 
     def evaluate(self, proposal: Proposal, client: Client, ledger: Ledger,
                  prices: dict[str, int], current_day: int) -> Decision:
+        shape_errors = proposal_shape_errors(proposal)
+        if shape_errors:
+            return Decision(False, shape_errors, -1, ledger.firm_revision,
+                            self.rules.version)
         if proposal.client_id not in ledger.accounts:
             return Decision(False, ("ACCOUNT_UNKNOWN",), -1, ledger.firm_revision,
                             self.rules.version)
         a = ledger.accounts[proposal.client_id]
         reasons: list[str] = []
+        if (type(current_day) is not int
+                or type(a.settled_cash) is not int
+                or any(type(aid) is not str or type(qty) is not int or qty < 0
+                       for aid, qty in a.holdings.items())):
+            return Decision(False, ("STATE_INVALID",), a.revision,
+                            ledger.firm_revision, self.rules.version)
+        if any(type(price) is not int or price <= 0 for price in prices.values()):
+            return Decision(False, ("MARKET_DATA_INVALID",), a.revision,
+                            ledger.firm_revision, self.rules.version)
         if proposal.day != current_day:
             reasons.append("ORDER_STALE")
         if proposal.asset_id not in self.instruments or proposal.asset_id not in prices:
             reasons.append("MARKET_DATA_MISSING")
-        if proposal.side not in {"BUY", "SELL"} or proposal.quantity <= 0:
-            reasons.append("ORDER_INVALID")
         if reasons:
             return Decision(False, tuple(sorted(set(reasons))), a.revision,
                             ledger.firm_revision, self.rules.version)
         asset = self.instruments[proposal.asset_id]
         mid = prices[asset.id]
-        if mid <= 0 or asset.daily_volume <= 0:
+        if type(mid) is not int or mid <= 0 or type(asset.daily_volume) is not int or asset.daily_volume <= 0:
             reasons.append("MARKET_DATA_INVALID")
             return Decision(False, tuple(reasons), a.revision, ledger.firm_revision,
                             self.rules.version)
@@ -123,10 +134,9 @@ class ComplianceGate:
                 reasons.append("DURATION")
             if asset.liquidity_days > client.liquidity_days or asset.maturity_day - current_day > client.horizon_days and asset.kind == "CORPORATE":
                 reasons.append("HORIZON_LIQUIDITY")
-            if proposal.source not in {"CURE", "WITHDRAWAL"}:
-                total_cost_bps = asset.spread_bps + self.rules.impact_bps + self.rules.fee_bps
-                if proposal.benefit_bps < total_cost_bps + self.rules.min_trade_benefit_bps:
-                    reasons.append("COST_BENEFIT")
+            total_cost_bps = asset.spread_bps + self.rules.impact_bps + self.rules.fee_bps
+            if proposal.benefit_bps < total_cost_bps + self.rules.min_trade_benefit_bps:
+                reasons.append("COST_BENEFIT")
             post_cash -= notional + fee
             holdings[asset.id] = holdings.get(asset.id, 0) + proposal.quantity
             firm_after = ledger.firm_holding(asset.id) + proposal.quantity
@@ -158,9 +168,8 @@ class ComplianceGate:
             for aid, qty in holdings.items():
                 item = self.instruments[aid]
                 value = qty * prices[aid]
-                if item.kind != "SOVEREIGN":
-                    issuer_values[item.issuer] = issuer_values.get(item.issuer, 0) + value
-                    sector_values[item.sector] = sector_values.get(item.sector, 0) + value
+                issuer_values[item.issuer] = issuer_values.get(item.issuer, 0) + value
+                sector_values[item.sector] = sector_values.get(item.sector, 0) + value
                 duration += value * item.duration_bps
                 if item.kind == "FUND" and value * 10_000 > post_nav * self.rules.fund_cap_bps:
                     reasons.append("FUND_CAP")

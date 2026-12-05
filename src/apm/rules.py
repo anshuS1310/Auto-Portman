@@ -28,6 +28,7 @@ class Rules:
     min_trade_benefit_bps: int
     min_rating_by_band: tuple[str, ...]
     max_duration_by_band: tuple[int, ...]
+    target_invested_bps_by_band: tuple[int, ...]
     restricted: frozenset[str]
 
     @classmethod
@@ -37,10 +38,11 @@ class Rules:
         p = raw["policy"]
         b = raw["bands"]
         expected_policy = {field.name for field in fields(cls)} - {
-            "min_rating_by_band", "max_duration_by_band", "restricted"}
+            "min_rating_by_band", "max_duration_by_band",
+            "target_invested_bps_by_band", "restricted"}
         if set(raw) - {"policy", "bands", "restricted"} or set(p) - expected_policy:
             raise ValueError("unknown rulebook field")
-        if set(b) != {"min_rating", "max_duration_bps"}:
+        if set(b) != {"min_rating", "max_duration_bps", "target_invested_bps"}:
             raise ValueError("invalid risk-band fields")
         if set(raw.get("restricted", {})) - {"assets"}:
             raise ValueError("unknown restricted-list field")
@@ -62,13 +64,15 @@ class Rules:
             min_trade_benefit_bps=int(p["min_trade_benefit_bps"]),
             min_rating_by_band=tuple(b["min_rating"]),
             max_duration_by_band=tuple(int(x) for x in b["max_duration_bps"]),
+            target_invested_bps_by_band=tuple(int(x) for x in b["target_invested_bps"]),
             restricted=frozenset(raw.get("restricted", {}).get("assets", [])),
         )
         result.validate()
         return result
 
     def validate(self) -> None:
-        if len(self.min_rating_by_band) != 5 or len(self.max_duration_by_band) != 5:
+        if (len(self.min_rating_by_band) != 5 or len(self.max_duration_by_band) != 5
+                or len(self.target_invested_bps_by_band) != 5):
             raise ValueError("exactly five band policies required")
         if any(r not in RATINGS for r in self.min_rating_by_band):
             raise ValueError("invalid rating in band policy")
@@ -81,5 +85,10 @@ class Rules:
             raise ValueError("no feasible cash buffer")
         if self.max_firm_exit_days <= 0 or self.max_cumulative_downgrade < 0:
             raise ValueError("invalid cure or downgrade bound")
+        targets = self.target_invested_bps_by_band
+        if (any(not 0 < value < 10_000 for value in targets)
+                or any(left > right for left, right in zip(targets, targets[1:]))
+                or any(value > 10_000 - self.cash_floor_bps for value in targets)):
+            raise ValueError("investment targets must rise by band and leave the cash floor")
         if self.fee_bps < 0 or self.impact_bps < 0 or self.min_trade_benefit_bps < 0:
             raise ValueError("negative cost parameter")

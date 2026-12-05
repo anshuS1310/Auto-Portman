@@ -9,7 +9,7 @@ from pathlib import Path
 import statistics
 import time
 
-from .domain import Client, Fill, Instrument, Proposal, rating_rank
+from .domain import Client, Fill, Instrument, Proposal, proposal_shape_errors, rating_rank
 from .gate import ComplianceGate, derived_soft_cap, fee_for, hard_limit_violations, worst_price
 from .ledger import Ledger
 from .rules import Rules
@@ -27,6 +27,15 @@ class IntegerRandom:
         x ^= (x << 17) & ((1 << 64) - 1)
         self.state = x & ((1 << 64) - 1)
         return self.state
+
+
+def rounded_div(numerator: int, denominator: int) -> int:
+    """Integer half-away-from-zero rounding avoids systematic floor drift."""
+    if denominator <= 0:
+        raise ValueError("denominator must be positive")
+    if numerator < 0:
+        return -((-numerator + denominator // 2) // denominator)
+    return (numerator + denominator // 2) // denominator
 
 
 def make_universe() -> dict[str, Instrument]:
@@ -114,7 +123,7 @@ class Market:
             # Bounded, integer-only prices keep replay portable.
             if not -3_000 <= move <= 300:
                 raise EnvelopeExceeded(f"day {day} asset {aid}: market shock {move} bps outside envelope")
-            new_price = max(1, self.prices[aid] * (10_000 + move) // 10_000)
+            new_price = max(1, rounded_div(self.prices[aid] * (10_000 + move), 10_000))
             if day > 0 and day % self.scenario.coupon_interval == 0 and asset.coupon_bps:
                 new_price = max(1, new_price - asset.coupon_bps // 4)
             updated[aid] = new_price
@@ -148,7 +157,9 @@ class ConstructionAgent:
         if nav <= 0 or day > client.kyc_expiry:
             return None
         risk_ceiling = self.risk.allow_risk(client, nav, a.high_water)
-        if sum(q * market.prices[aid] for aid, q in a.holdings.items()) * 10_000 >= nav * 7_000:
+        invested = sum(q * market.prices[aid] for aid, q in a.holdings.items())
+        target_bps = rules.target_invested_bps_by_band[client.band - 1]
+        if invested * 10_000 >= nav * (target_bps - 100):
             return None
         candidates: list[tuple[int, str]] = []
         for aid in sorted(market.instruments):
@@ -165,12 +176,19 @@ class ConstructionAgent:
             return None
         candidates.sort(key=lambda row: (-row[0], row[1]))
         aid = candidates[0][1]
-        qty = max(1, nav * min(rules.max_order_bps, 400) // (10_000 * market.prices[aid]))
+        buy_budget = min(nav * min(rules.max_order_bps, 400) // 10_000,
+                         nav * target_bps // 10_000 - invested)
+        if buy_budget < market.prices[aid]:
+            return None
+        qty = buy_budget // market.prices[aid]
         return Proposal(f"P{day:04d}-{client.id}-{sequence}", client.id, aid, "BUY",
                         qty, day, "CONSTRUCTION", "target allocation and research signal", 150)
 
 
 class RebalanceAgent:
+    def __init__(self, risk: RiskAgent) -> None:
+        self.risk = risk
+
     def propose_cure(self, day: int, client: Client, ledger: Ledger, market: Market,
                      rules: Rules, announced: tuple[ScheduledEvent, ...],
                      sequence: int) -> Proposal | None:
@@ -196,6 +214,15 @@ class RebalanceAgent:
                                 "SELL", qty, day, "CURE", "sell restricted or unsuitable holding")
         nav = a.nav(market.prices)
         if nav > 0:
+            risk_ceiling = self.risk.allow_risk(client, nav, a.high_water)
+            if risk_ceiling < client.band:
+                for aid in sorted(a.holdings):
+                    if market.instruments[aid].risk > risk_ceiling:
+                        qty = min(a.holdings[aid], max(1, nav * rules.max_order_bps
+                                                       // (10_000 * market.prices[aid])))
+                        return Proposal(f"RISK{day:04d}-{client.id}-{sequence}", client.id,
+                                        aid, "SELL", qty, day, "RISK",
+                                        "observed drawdown approached tolerance")
             for aid in sorted(a.holdings):
                 item = market.instruments[aid]
                 if item.kind == "SOVEREIGN":
@@ -206,6 +233,53 @@ class RebalanceAgent:
                     qty = min(a.holdings[aid], max(1, a.holdings[aid] // 4))
                     return Proposal(f"C{day:04d}-{client.id}-{sequence}", client.id,
                                     aid, "SELL", qty, day, "CURE", "issuer soft-buffer drift")
+        return None
+
+    def propose_withdrawal_sell(self, day: int, client: Client, ledger: Ledger,
+                                market: Market, rules: Rules, amount_due: int,
+                                sequence: int) -> Proposal | None:
+        account = ledger.accounts[client.id]
+        nav = account.nav(market.prices)
+        shortfall = amount_due + nav * rules.cash_floor_bps // 10_000 - account.spendable_cash()
+        if shortfall <= 0 or nav <= 0:
+            return None
+        ranked = sorted(account.holdings, key=lambda aid: (
+            market.instruments[aid].liquidity_days,
+            market.instruments[aid].spread_bps,
+            market.instruments[aid].risk, aid))
+        for aid in ranked:
+            price = market.prices[aid]
+            order_limit = nav * rules.max_order_bps // (10_000 * price)
+            qty = min(account.holdings[aid], order_limit,
+                      max(1, (shortfall + price - 1) // price))
+            if qty > 0:
+                return Proposal(f"WSELL{day:04d}-{client.id}-{sequence}", client.id,
+                                aid, "SELL", qty, day, "WITHDRAWAL",
+                                "raise settled cash for pending withdrawal")
+        return None
+
+    def propose_rebalance(self, day: int, client: Client, ledger: Ledger,
+                          market: Market, rules: Rules, sequence: int) -> Proposal | None:
+        account = ledger.accounts[client.id]
+        nav = account.nav(market.prices)
+        if nav <= 0:
+            return None
+        invested = sum(qty * market.prices[aid] for aid, qty in account.holdings.items())
+        target_bps = rules.target_invested_bps_by_band[client.band - 1]
+        if invested * 10_000 <= nav * (target_bps + 100):
+            return None
+        excess = invested - nav * target_bps // 10_000
+        ranked = sorted(account.holdings,
+                        key=lambda aid: (-account.holdings[aid] * market.prices[aid], aid))
+        for aid in ranked:
+            price = market.prices[aid]
+            qty = min(account.holdings[aid],
+                      max(1, (excess + price - 1) // price),
+                      nav * rules.max_order_bps // (10_000 * price))
+            if qty > 0:
+                return Proposal(f"REB{day:04d}-{client.id}-{sequence}", client.id,
+                                aid, "SELL", qty, day, "REBALANCE",
+                                "restore 70 percent invested target")
         return None
 
 
@@ -261,9 +335,12 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
     market = Market(instruments, seed, scenario)
     ledger = Ledger()
     gate = ComplianceGate(rules, instruments)
-    constructor = ConstructionAgent(ResearchAgent(), RiskAgent())
-    rebalancer = RebalanceAgent()
+    risk_agent = RiskAgent()
+    constructor = ConstructionAgent(ResearchAgent(), risk_agent)
+    rebalancer = RebalanceAgent(risk_agent)
     external_orders: dict[int, list[Proposal]] = defaultdict(list)
+    input_rejections: list[dict] = []
+    seen_proposal_ids: set[str] = set()
     external_prices: dict[int, dict[str, int]] = {}
     if prices_path is not None:
         for line_number, raw_line in enumerate(Path(prices_path).read_text(encoding="utf-8").splitlines(), 1):
@@ -283,16 +360,33 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                 continue
             try:
                 order = Proposal(**json.loads(raw_line))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"invalid proposal on line {line_number}: {exc}") from exc
+            except (TypeError, ValueError):
+                input_rejections.append({"line": line_number, "reason": "ORDER_INVALID"})
+                continue
+            if type(order.source) is not str or not order.source:
+                input_rejections.append({"line": line_number, "reason": "ORDER_INVALID"})
+                continue
+            # Provenance is assigned by the runtime; proposer supplied labels are ignored.
+            order = replace(order, source="EXTERNAL")
+            errors = proposal_shape_errors(order)
+            if errors:
+                input_rejections.append({"line": line_number, "reason": errors[0]})
+                continue
+            if order.id in seen_proposal_ids:
+                input_rejections.append({"line": line_number, "reason": "DUPLICATE_PROPOSAL_ID"})
+                continue
+            seen_proposal_ids.add(order.id)
             if not 0 <= order.day < sessions or order.client_id not in clients:
-                raise ValueError(f"proposal on line {line_number} has invalid day or client")
+                input_rejections.append({"line": line_number, "reason": "ORDER_INVALID"})
+                continue
             external_orders[order.day].append(order)
     initial_cash = 10_000_000
     for cid in sorted(clients):
         ledger.add_account(cid, initial_cash)
     gate_latencies: list[int] = []
     rejections: dict[str, int] = defaultdict(int)
+    for rejected in input_rejections:
+        rejections[rejected["reason"]] += 1
     daily_returns: dict[int, list[int]] = defaultdict(list)
     wealth_index = {cid: 1_000_000 for cid in clients}
     peak_index = dict(wealth_index)
@@ -314,12 +408,15 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
     event_time_breaches = 0
     holdings_exceptions = 0
     unfilled_withdrawals = 0
+    pending_withdrawals: dict[str, list[tuple[int, int]]] = defaultdict(list)
     start = time.perf_counter()
     if audit:
         audit.append({"type": "config", "seed": seed, "sessions": sessions,
                       "policy": asdict(rules), "clients": [asdict(clients[c]) for c in sorted(clients)],
                       "instruments": [asdict(instruments[i]) for i in sorted(instruments)],
                       "scenario": asdict(scenario)})
+        for rejected in input_rejections:
+            audit.append({"type": "input_rejection", **rejected})
     recorded_events = 0
     for day in range(sessions):
         ledger.start_day()
@@ -355,15 +452,19 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                 flow[cid] += amount
         if day > 0 and day % scenario.withdrawal_interval == 0:
             for cid in sorted(clients):
-                amount = scenario.withdrawal_cents
-                a = ledger.accounts[cid]
-                cash_after = a.spendable_cash() - amount
-                cash_floor = a.nav(prices) * rules.cash_floor_bps // 10_000
-                if cash_after >= cash_floor and ledger.withdraw(
-                        cid, amount, f"W{day}-{cid}", day):
-                    flow[cid] -= amount
-                else:
-                    unfilled_withdrawals += 1
+                pending_withdrawals[cid].append((day, scenario.withdrawal_cents))
+        for cid in sorted(clients):
+            queue = pending_withdrawals[cid]
+            account = ledger.accounts[cid]
+            while queue:
+                due_day, amount = queue[0]
+                cash_floor = account.nav(prices) * rules.cash_floor_bps // 10_000
+                if account.spendable_cash() - amount < cash_floor:
+                    break
+                if not ledger.withdraw(cid, amount, f"W{due_day}-{cid}", day):
+                    raise AssertionError("queued withdrawal could not be booked")
+                flow[cid] -= amount
+                queue.pop(0)
         if day > 0 and day % scenario.coupon_interval == 0:
             for cid in sorted(clients):
                 a = ledger.accounts[cid]
@@ -386,8 +487,16 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                                               scenario.announced(day), 0)
                 if cure:
                     proposals.append(cure)
+                elif pending_withdrawals[cid]:
+                    order = rebalancer.propose_withdrawal_sell(
+                        day, client, ledger, market, rules,
+                        sum(amount for _, amount in pending_withdrawals[cid]), 0)
+                    if order:
+                        proposals.append(order)
                 else:
-                    order = constructor.propose(day, client, ledger, market, rules, 0)
+                    order = rebalancer.propose_rebalance(day, client, ledger, market, rules, 0)
+                    if order is None:
+                        order = constructor.propose(day, client, ledger, market, rules, 0)
                     if order:
                         proposals.append(order)
         approved: list[tuple[Proposal, int]] = []
@@ -423,7 +532,9 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                 fill = Fill(f"F-{order.id}", order.id, order.client_id, aid, side,
                             qty, px, fee, day, final.account_revision,
                             final.firm_revision)
-                ledger.apply_fill(fill, final.account_revision, final.firm_revision)
+                if not ledger.apply_fill(fill, final.account_revision, final.firm_revision):
+                    rejections["DUPLICATE_FILL"] += 1
+                    continue
                 if hard_limit_violations(ledger.accounts[order.client_id],
                                          clients[order.client_id], prices, instruments, rules):
                     raise AssertionError("approved fill created a hard-limit breach")
@@ -458,9 +569,10 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                 a.high_water = nav
             before = prior_nav[cid]
             if before > 0:
-                daily_bps = (nav - flow[cid] - before) * 10_000 // before
+                daily_bps = rounded_div((nav - flow[cid] - before) * 10_000, before)
                 daily_returns[initial_bands[cid]].append(daily_bps)
-                wealth_index[cid] = max(0, wealth_index[cid] * (10_000 + daily_bps) // 10_000)
+                wealth_index[cid] = max(0, rounded_div(
+                    wealth_index[cid] * (10_000 + daily_bps), 10_000))
                 peak_index[cid] = max(peak_index[cid], wealth_index[cid])
                 max_drawdown[cid] = max(max_drawdown[cid],
                                         (peak_index[cid] - wealth_index[cid]) * 10_000
@@ -472,9 +584,12 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
         for band in range(1, 6):
             eligible = eligible_baseline[band]
             if eligible:
-                asset_return_bps = sum((prices[aid] - prior_prices[aid]) * 10_000
-                                       // prior_prices[aid] for aid in eligible) // len(eligible)
-                model_index[band] = model_index[band] * (10_000 + asset_return_bps * 7 // 10) // 10_000
+                asset_return_bps = rounded_div(sum(rounded_div(
+                    (prices[aid] - prior_prices[aid]) * 10_000, prior_prices[aid])
+                    for aid in eligible), len(eligible))
+                model_index[band] = rounded_div(
+                    model_index[band] * (10_000 + rounded_div(asset_return_bps * 7, 10)),
+                    10_000)
         if audit:
             for event in ledger.events[recorded_events:]:
                 audit.append({"type": "ledger", "event": event})
@@ -487,6 +602,7 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                   "receivables": sum(x.amount for x in ledger.accounts[cid].receivables),
                   "payables": sum(x.amount for x in ledger.accounts[cid].payables)}
             for cid in sorted(clients)}})
+    unfilled_withdrawals = sum(len(queue) for queue in pending_withdrawals.values())
     elapsed = time.perf_counter() - start
     final_nav = sum(a.nav(market.prices) for a in ledger.accounts.values())
     deposits = sum(a.deposits for a in ledger.accounts.values())
