@@ -4,7 +4,7 @@
 
 **Institution & Roll Identifier:** Vellore Institute of Technology | 23BAI11210
 
-**GitHub Repository Link:** [URL — candidate to fill]
+**GitHub Repository Link:** https://github.com/anshuS1310/yubi_challenge
 
 **Target Commit Hash:** `f350fcfdfd4dc2a7b6e9ca160f3565af569177c5`
 
