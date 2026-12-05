@@ -42,6 +42,7 @@ The container entry point is `python -m apm.cli`. For example, from a Python env
 python -m apm.cli run --seed 2027 --accounts 50 --sessions 504 --output output/seed-2027
 python -m apm.cli audit output/seed-2027/audit.jsonl
 python -m apm.cli benchmark --seeds 10 --output output/benchmark.json
+python -m apm.cli benchmark --seeds 60 --seed-start 200 --output output/fresh-seeds-200-259.json
 ```
 
 To replace the built-in proposer, pass `--proposals-jsonl path/to/orders.jsonl` to `run`. Each line is a JSON object with `id`, `client_id`, `asset_id`, `side` (`BUY` or `SELL`), `quantity`, `day`, `source`, `reason`, and `benefit_bps`. Such proposals are untrusted, their source label is replaced with `EXTERNAL`, and they pass through the same gate. The `gate` subcommand accepts one JSON request on standard input with `client`, `account`, `proposal`, `instruments`, `prices`, and `day` fields. Its output explicitly says it is a **test surface with caller-supplied account state**; the simulation uses its own ledger as the authoritative state.

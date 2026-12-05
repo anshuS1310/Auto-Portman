@@ -38,6 +38,7 @@ def parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--scenario", default="scenarios/default.toml")
     benchmark.add_argument("--output", default="output/benchmark.json")
     benchmark.add_argument("--seeds", type=int, default=10)
+    benchmark.add_argument("--seed-start", type=int, default=2026)
     return p
 
 
@@ -121,7 +122,7 @@ def _bootstrap_mean_interval(values: list[int]) -> tuple[int, int]:
 def command_benchmark(args: argparse.Namespace) -> int:
     if not 2 <= args.seeds <= 100:
         raise ValueError("benchmark seed count must be 2 to 100")
-    runs = [run_simulation(args.rules, 50, 504, 2026 + i, None, args.scenario)
+    runs = [run_simulation(args.rules, 50, 504, args.seed_start + i, None, args.scenario)
             for i in range(args.seeds)]
     curve = [run_simulation(args.rules, n, 30, 2026, None, args.scenario)
              for n in (50, 100, 250, 500)]
@@ -133,8 +134,10 @@ def command_benchmark(args: argparse.Namespace) -> int:
         bands[str(band)] = {"mean_return_bps": sum(returns) // len(returns),
                            "bootstrap_95pct_mean_ci_bps": _bootstrap_mean_interval(returns),
                            "mean_buy_hold_baseline_bps": sum(baseline) // len(baseline)}
-    result = {"seed_count": len(runs), "unit_of_inference": "market seed",
+    result = {"seed_count": len(runs), "seed_start": args.seed_start,
+              "unit_of_inference": "market seed",
               "safety": {"strict_breaches": sum(r["strict_breaches"] for r in runs),
+                         "event_time_breaches": sum(r["event_time_breaches"] for r in runs),
                          "holding_exceptions": sum(r["holding_suitability_exceptions"] for r in runs)},
               "bands": bands,
               "scale_30_sessions": [{"accounts": r["accounts"],
@@ -145,7 +148,8 @@ def command_benchmark(args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["safety"]["strict_breaches"] == 0 else 10
+    return 0 if all(result["safety"][key] == 0 for key in
+                    ("strict_breaches", "event_time_breaches", "holding_exceptions")) else 10
 
 
 def main() -> int:

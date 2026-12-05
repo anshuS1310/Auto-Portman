@@ -38,6 +38,13 @@ def rounded_div(numerator: int, denominator: int) -> int:
     return (numerator + denominator // 2) // denominator
 
 
+def total_return_bps(start_price: int, end_price: int, coupon_per_lot: int = 0) -> int:
+    if start_price <= 0:
+        raise ValueError("start price must be positive")
+    return rounded_div((end_price + coupon_per_lot - start_price) * 10_000,
+                       start_price)
+
+
 def make_universe() -> dict[str, Instrument]:
     universe: dict[str, Instrument] = {}
     for i in range(5):
@@ -225,12 +232,12 @@ class RebalanceAgent:
                                         "observed drawdown approached tolerance")
             for aid in sorted(a.holdings):
                 item = market.instruments[aid]
-                if item.kind == "SOVEREIGN":
-                    continue
                 value = sum(q * market.prices[other] for other, q in a.holdings.items()
                             if market.instruments[other].issuer == item.issuer)
                 if value * 10_000 > nav * derived_soft_cap(rules.issuer_cap_bps):
-                    qty = min(a.holdings[aid], max(1, a.holdings[aid] // 4))
+                    excess = value - nav * derived_soft_cap(rules.issuer_cap_bps) // 10_000
+                    qty = min(a.holdings[aid], max(1,
+                              (excess + market.prices[aid] - 1) // market.prices[aid]))
                     return Proposal(f"C{day:04d}-{client.id}-{sequence}", client.id,
                                     aid, "SELL", qty, day, "CURE", "issuer soft-buffer drift")
         return None
@@ -279,7 +286,7 @@ class RebalanceAgent:
             if qty > 0:
                 return Proposal(f"REB{day:04d}-{client.id}-{sequence}", client.id,
                                 aid, "SELL", qty, day, "REBALANCE",
-                                "restore 70 percent invested target")
+                                f"restore band {client.band} invested target")
         return None
 
 
@@ -333,6 +340,7 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
             clients[client.id] = client
     initial_bands = {cid: clients[cid].band for cid in clients}
     market = Market(instruments, seed, scenario)
+    baseline_coupons = {aid: 0 for aid in instruments}
     ledger = Ledger()
     gate = ComplianceGate(rules, instruments)
     risk_agent = RiskAgent()
@@ -466,6 +474,8 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                 flow[cid] -= amount
                 queue.pop(0)
         if day > 0 and day % scenario.coupon_interval == 0:
+            for aid, item in instruments.items():
+                baseline_coupons[aid] += item.coupon_bps // 4
             for cid in sorted(clients):
                 a = ledger.accounts[cid]
                 for aid, qty in sorted(a.holdings.items()):
@@ -584,8 +594,10 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
         for band in range(1, 6):
             eligible = eligible_baseline[band]
             if eligible:
-                asset_return_bps = rounded_div(sum(rounded_div(
-                    (prices[aid] - prior_prices[aid]) * 10_000, prior_prices[aid])
+                day_coupon = (day > 0 and day % scenario.coupon_interval == 0)
+                asset_return_bps = rounded_div(sum(total_return_bps(
+                    prior_prices[aid], prices[aid],
+                    instruments[aid].coupon_bps // 4 if day_coupon else 0)
                     for aid in eligible), len(eligible))
                 model_index[band] = rounded_div(
                     model_index[band] * (10_000 + rounded_div(asset_return_bps * 7, 10)),
@@ -614,6 +626,10 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
         mean = statistics.fmean(returns) if returns else 0
         vol = statistics.pstdev(returns) if len(returns) > 1 else 0
         members = [cid for cid in clients if initial_bands[cid] == band]
+        member_nav = sum(ledger.accounts[cid].nav(market.prices) for cid in members)
+        member_invested = sum(qty * market.prices[aid]
+                              for cid in members
+                              for aid, qty in ledger.accounts[cid].holdings.items())
         average_return = sum((wealth_index[cid] - 1_000_000) * 10_000 // 1_000_000
                              for cid in members) // max(1, len(members))
         worst_drawdown = max((max_drawdown[cid] for cid in members), default=0)
@@ -622,9 +638,10 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                             // max(1, crash_start[cid]) for cid in crash_members)
                         // len(crash_members) if crash_members else None)
         eligible = eligible_baseline[band]
-        buy_hold_return = (sum((market.prices[aid] - market.initial_prices[aid])
-                               * 7_000 // (len(eligible) * market.initial_prices[aid])
-                               for aid in eligible) if eligible else 0)
+        buy_hold_return = (sum(rounded_div(
+            total_return_bps(market.initial_prices[aid], market.prices[aid],
+                             baseline_coupons[aid]) * 7,
+            10 * len(eligible)) for aid in eligible) if eligible else 0)
         band_stats[str(band)] = {"mean_daily_return_bps": round(mean, 2),
                                 "daily_volatility_bps": round(vol, 2),
                                 "sharpe_annualized": round(mean / vol * (252 ** .5), 3) if vol else 0,
@@ -632,6 +649,8 @@ def run_simulation(rules_path: str | Path, accounts: int = 50, sessions: int = 5
                                 "max_drawdown_bps": worst_drawdown,
                                 "client_drawdown_tolerance_bps": min((clients[cid].drawdown_bps
                                                                       for cid in members), default=0),
+                                "invested_fraction_bps": (member_invested * 10_000
+                                                           // member_nav if member_nav else 0),
                                 "crash_window_return_bps": crash_return,
                                 "cash_baseline_return_bps": 0,
                                 "buy_hold_baseline_return_bps": buy_hold_return,

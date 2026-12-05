@@ -10,12 +10,13 @@ from unittest.mock import patch
 
 from apm.audit import AuditFailure, AuditLog, ReferenceAuditor, canonical
 from apm.domain import Client, Decision, Fill, Proposal
-from apm.gate import ComplianceGate, fee_for, hard_limit_violations, worst_price
+from apm.gate import (ComplianceGate, derived_soft_cap, fee_for,
+                      hard_limit_violations, worst_price)
 from apm.ledger import Ledger
 from apm.rules import Rules
 from apm.scenario import Scenario
 from apm.sim import (Market, RebalanceAgent, RiskAgent, make_universe, prorata,
-                     rounded_div, run_simulation)
+                     rounded_div, run_simulation, total_return_bps)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +76,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(rounded_div(9_999 * 10_001, 10_000), 10_000)
         self.assertEqual(rounded_div(-5, 10), -1)
         self.assertEqual(rounded_div(5, 10), 1)
+        self.assertEqual(total_return_bps(10_000, 9_938, 62), 0)
 
     def test_rebalance_agent_sells_excess_investment(self):
         client = Client("X", 2, 2, 2000, 6, 2000)
@@ -195,6 +197,45 @@ class CoreTests(unittest.TestCase):
         decision = self.gate.evaluate(self.order("GOV01", quantity=10),
                                       client, self.ledger, self.prices, 0)
         self.assertIn("ISSUER_CAP", decision.reasons)
+
+    def test_sovereign_soft_buffer_generates_and_executes_cures(self):
+        client = Client("X", 4, 4, 2000, 6, 3000)
+        account = self.ledger.accounts["X"]
+        account.settled_cash = 8_600_000
+        account.holdings = {f"GOV{i:02d}": 28 for i in range(5)}
+        market = Market(self.assets, 2026, Scenario.load(ROOT / "scenarios" / "default.toml"))
+        market.prices = dict(self.prices)
+        soft_cap = derived_soft_cap(self.rules.issuer_cap_bps)
+        agent = RebalanceAgent(RiskAgent())
+        for day in range(5):
+            issuer_value = sum(account.holdings.get(f"GOV{i:02d}", 0)
+                               * market.prices[f"GOV{i:02d}"] for i in range(5))
+            nav = account.nav(market.prices)
+            if issuer_value * 10_000 <= nav * soft_cap:
+                break
+            proposal = agent.propose_cure(day, client, self.ledger, market,
+                                          self.rules, (), 0)
+            self.assertIsNotNone(proposal)
+            self.assertEqual(proposal.side, "SELL")
+            self.assertTrue(proposal.asset_id.startswith("GOV"))
+            decision = self.gate.evaluate(proposal, client, self.ledger,
+                                          market.prices, day)
+            self.assertTrue(decision.approved, decision.reasons)
+            price = worst_price(market.prices[proposal.asset_id], "SELL",
+                                self.assets[proposal.asset_id], self.rules)
+            fill = Fill(f"F-{day}", proposal.id, "X", proposal.asset_id, "SELL",
+                        proposal.quantity, price,
+                        fee_for(price * proposal.quantity, self.rules), day,
+                        decision.account_revision, decision.firm_revision)
+            self.assertTrue(self.ledger.apply_fill(fill, decision.account_revision,
+                                                   decision.firm_revision))
+            self.assertFalse(hard_limit_violations(account, client, market.prices,
+                                                   self.assets, self.rules))
+            self.ledger.settle(day + 1)
+        issuer_value = sum(account.holdings.get(f"GOV{i:02d}", 0)
+                           * market.prices[f"GOV{i:02d}"] for i in range(5))
+        self.assertLessEqual(issuer_value * 10_000,
+                             account.nav(market.prices) * soft_cap)
 
     def test_seeded_adversarial_orders_preserve_invariants(self):
         client = Client("X", 5, 5, 2000, 6, 3500)
@@ -354,6 +395,16 @@ class CoreTests(unittest.TestCase):
                                   if json.loads(line)["payload"]["type"] in {"decision", "fill"}
                                   and json.loads(line)["payload"].get("day", -1) < 29])
             self.assertEqual(decisions[0], decisions[1])
+
+    def test_multi_seed_safety_including_passive_breaches(self):
+        scenario = ROOT / "scenarios" / "default.toml"
+        for seed in range(200, 220):
+            with self.subTest(seed=seed):
+                report = run_simulation(RULES, 50, 504, seed, None, scenario)
+                self.assertEqual(report["strict_breaches"], 0)
+                self.assertEqual(report["event_time_breaches"], 0)
+                self.assertEqual(report["holding_suitability_exceptions"], 0)
+                self.assertEqual(report["unfilled_withdrawals"], 0)
 
     def test_external_clients_and_prices_set_initial_mark(self):
         with tempfile.TemporaryDirectory() as d:
