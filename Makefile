@@ -1,7 +1,7 @@
 .PHONY: run test bench
 
-IMAGE := yubi-apm:local
-TEST_IMAGE := yubi-apm:test
+IMAGE := auto-portman:local
+TEST_IMAGE := auto-portman:test
 
 run:
 	@mkdir -p output

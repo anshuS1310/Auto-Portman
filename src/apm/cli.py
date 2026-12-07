@@ -17,7 +17,7 @@ from .sim import IntegerRandom, run_simulation
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Autonomous Portfolio Management System")
+    p = argparse.ArgumentParser(description="Auto PortMan portfolio simulation")
     sub = p.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="run the complete seeded simulation")
     run.add_argument("--accounts", type=int, default=50)
@@ -166,7 +166,7 @@ def main() -> int:
             return command_benchmark(args)
         raise ValueError("unknown command")
     except (ValueError, TypeError, KeyError, OSError, AuditFailure) as exc:
-        print(f"APM error: {exc}", file=sys.stderr)
+        print(f"Auto PortMan error: {exc}", file=sys.stderr)
         return 30
 
 
